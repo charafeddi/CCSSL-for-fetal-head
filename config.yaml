@@ -1,0 +1,65 @@
+# Configuration file for CC-SSL Training
+
+# Data paths
+data:
+  labeled_image_dir: "dataset/training/labeled/images"
+  labeled_mask_dir: "dataset/training/labeled/masks"
+  unlabeled_image_dir: "dataset/training/unlabeled/images"
+  test_image_dir: "dataset/test/images"
+  test_mask_dir: "dataset/test/masks"
+  # Alternative dataset with 10-90
+  dataset_90_10:
+    labeled_image_dir: "dataset-10-90/training/labeled/images"
+    labeled_mask_dir: "dataset-10-90/training/labeled/masks"
+    unlabeled_image_dir: "dataset-10-90/training/unlabeled/images"
+    test_image_dir: "dataset-10-90/test/images"
+    test_mask_dir: "dataset-10-90/test/masks"
+# Data parameters
+data_params:
+  batch_size: 8
+  num_workers: 4
+  img_size: [256, 256]  # [height, width]
+  train_split: 0.8
+  save_freq: 10
+
+# Test parameters
+test:
+  batch_size: 8
+  num_workers: 4
+  img_size: [256, 256]  # [height, width]
+
+# Training parameters
+training:
+  batch_size: 8
+  num_epochs: 100
+  learning_rate: 0.0001
+  weight_decay: 0.00001
+  img_size: [256, 256]  # [height, width]
+  num_workers: 4
+  train_split: 0.8
+  save_freq: 10
+
+# Loss weights
+# CRITICAL FIX: Dice-dominant loss (2*Dice + BCE) for sparse foreground masks
+# This prevents models from defaulting to "all black" predictions
+loss:
+  dice_weight: 0.67  # Increased from 0.5 to 0.67 (2*Dice + BCE)
+  bce_weight: 0.33   # Decreased from 0.5 to 0.33
+  cons_weight: 1.0
+
+# Judge parameters (DS-AF)
+judge:
+  boundary_weight: 0.5
+  contour_weight: 0.5
+
+# Teacher parameters (EMA)
+teacher:
+  alpha_reward: 0.999      # Fast EMA when quality > threshold
+  alpha_penalty: 0.9999    # Slow EMA when quality <= threshold
+  quality_threshold: 0.7
+
+# Logging and saving
+logging:
+  log_dir: "logs"
+  checkpoint_dir: "checkpoints"
+
