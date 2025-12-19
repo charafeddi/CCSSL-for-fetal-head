@@ -20,7 +20,7 @@ from scipy.ndimage import (
 
 # --- Utility Functions for Surface Distance Metrics ---
 
-def _prepare_numpy_masks(prediction, target):
+def _prepare_numpy_masks(prediction, target, threshold=0.5):
     """
     Convert tensors to numpy arrays with consistent shape (B, H, W).
     Applies light Gaussian smoothing before binarisation to preserve
@@ -45,8 +45,8 @@ def _prepare_numpy_masks(prediction, target):
         pred_smoothed = gaussian_filter(pred_b.astype(np.float32), sigma=0.5)
         target_smoothed = gaussian_filter(target_b.astype(np.float32), sigma=0.5)
 
-        masks_pred.append(pred_smoothed >= 0.5)
-        masks_target.append(target_smoothed >= 0.5)
+        masks_pred.append(pred_smoothed >= threshold)
+        masks_target.append(target_smoothed >= 0.5)  # GT always uses 0.5
 
     return masks_pred, masks_target
 
@@ -86,12 +86,12 @@ def _get_surface_distances(mask_a, mask_b, voxel_spacing=None):
     return surface_distances_a_to_b, surface_distances_b_to_a, 'valid'
 
 
-def compute_hd95(prediction, target, voxel_spacing=None):
+def compute_hd95(prediction, target, voxel_spacing=None, threshold=0.5):
     """
     Compute 95th percentile Hausdorff Distance (HD95).
     Returns np.inf when one mask is empty and the other is not.
     """
-    masks_pred, masks_target = _prepare_numpy_masks(prediction, target)
+    masks_pred, masks_target = _prepare_numpy_masks(prediction, target, threshold=threshold)
     batch_hd95 = []
 
     for pred_b, target_b in zip(masks_pred, masks_target):
@@ -111,12 +111,12 @@ def compute_hd95(prediction, target, voxel_spacing=None):
     return float(np.mean(batch_hd95))
 
 
-def compute_asd(prediction, target, voxel_spacing=None):
+def compute_asd(prediction, target, voxel_spacing=None, threshold=0.5):
     """
     Compute Average Surface Distance (ASD).
     Returns np.inf when one mask is empty and the other is not.
     """
-    masks_pred, masks_target = _prepare_numpy_masks(prediction, target)
+    masks_pred, masks_target = _prepare_numpy_masks(prediction, target, threshold=threshold)
     batch_asd = []
 
     for pred_b, target_b in zip(masks_pred, masks_target):
@@ -137,7 +137,7 @@ def compute_asd(prediction, target, voxel_spacing=None):
 
 # --- Overlap Metrics ---
 
-def compute_dice(prediction, target, smooth=1e-6):
+def compute_dice(prediction, target, smooth=1e-6, threshold=0.5):
     """
     Compute Dice coefficient (DSC).
     """
@@ -148,8 +148,8 @@ def compute_dice(prediction, target, smooth=1e-6):
         target = target.squeeze(1)
     
     # Binarize and ensure float type
-    prediction = (prediction > 0.5).float()
-    target = (target > 0.5).float()
+    prediction = (prediction > threshold).float()
+    target = (target > 0.5).float()  # GT always uses 0.5
     
     # Calculate intersection and union for each item in the batch
     intersection = (prediction * target).sum(dim=(1, 2))
@@ -159,7 +159,7 @@ def compute_dice(prediction, target, smooth=1e-6):
     return dice.mean().item()
 
 
-def compute_iou(prediction, target, smooth=1e-6):
+def compute_iou(prediction, target, smooth=1e-6, threshold=0.5):
     """
     Compute Intersection over Union (IoU).
     """
@@ -170,8 +170,8 @@ def compute_iou(prediction, target, smooth=1e-6):
         target = target.squeeze(1)
     
     # Binarize and ensure float type
-    prediction = (prediction > 0.5).float()
-    target = (target > 0.5).float()
+    prediction = (prediction > threshold).float()
+    target = (target > 0.5).float()  # GT always uses 0.5
     
     # Calculate intersection and union for each item in the batch
     intersection = (prediction * target).sum(dim=(1, 2))
@@ -187,36 +187,41 @@ class SegmentationMetrics:
     """
     A class to compute all relevant segmentation evaluation metrics.
     """
-    def __init__(self, voxel_spacing=None):
+    def __init__(self, voxel_spacing=None, threshold=0.5):
         """
         Args:
             voxel_spacing (tuple or list): Spacing (e.g., [x, y]) in physical units
                                             for distance metrics (HD95, ASD). 
                                             If None, pixel units are used.
+            threshold (float): Threshold for binary segmentation (default: 0.5)
         """
         self.voxel_spacing = voxel_spacing
+        self.threshold = threshold
 
-    def compute_all_metrics(self, prediction, target):
+    def compute_all_metrics(self, prediction, target, threshold=None):
         """
         Compute all metrics for a given batch of predictions and targets.
         
         Args:
             prediction: (B, H, W) or (B, 1, H, W) tensor of probability maps (float)
             target: (B, H, W) or (B, 1, H, W) tensor of ground truth labels (float/int)
+            threshold: Optional threshold override (if None, uses self.threshold)
             
         Returns:
             dict: Dictionary with all computed metrics.
         """
+        # Use provided threshold or default
+        use_threshold = threshold if threshold is not None else self.threshold
         
         # Overlap Metrics
-        dice = compute_dice(prediction, target)
-        iou = compute_iou(prediction, target)
+        dice = compute_dice(prediction, target, threshold=use_threshold)
+        iou = compute_iou(prediction, target, threshold=use_threshold)
         
         # Surface Distance Metrics (requires CPU/Numpy conversion)
         # We only compute these if we have enough dimensions (B, H, W)
         try:
-            hd95 = compute_hd95(prediction, target, self.voxel_spacing)
-            asd = compute_asd(prediction, target, self.voxel_spacing)
+            hd95 = compute_hd95(prediction, target, self.voxel_spacing, threshold=use_threshold)
+            asd = compute_asd(prediction, target, self.voxel_spacing, threshold=use_threshold)
         except Exception as e:
             print(f"Warning: Failed to compute surface distance metrics (HD95/ASD). Error: {e}")
             hd95 = float('nan')

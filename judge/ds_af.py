@@ -85,7 +85,7 @@ class DualScoringJudge(nn.Module):
         if len(predictions.shape) == 5 and predictions.shape[2] == 1:
             predictions = predictions.squeeze(2)
         
-        if len(predictions.shape) != 4 or predictions.shape[1] not in [1, 3]:
+        if len(predictions.shape) != 4 or predictions.shape[1] < 1:
             raise ValueError(f"Final prediction shape is unexpected: {predictions.shape}, expected (B, N, H, W)")
         
         return predictions

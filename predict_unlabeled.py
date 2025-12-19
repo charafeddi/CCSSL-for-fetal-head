@@ -1,6 +1,6 @@
-"""
+""" 
 Prediction script for unlabeled images
-Tests all models (Students A, B, C, and Teacher) on unlabeled images
+Tests all models (Students A, B, and Teacher) on unlabeled images
 Teacher performs hard copy from best student before prediction
 """
 
@@ -15,8 +15,8 @@ matplotlib.use('Agg')  # Use non-interactive backend
 import matplotlib.pyplot as plt
 import cv2
 
-from models import UNet, SwinUNet, GeomAwareUNet
-from models.teacher import TeacherModel
+from models import UNet, SwinUNet
+from models.teacher import CrossAttentionTeacher
 from data import FetalHeadDataset
 from judge.ds_af import DualScoringJudge
 
@@ -35,9 +35,10 @@ def find_best_student(checkpoint, device):
             # Find student with lowest validation loss
             val_losses = {
                 'A': history['student_a_val_loss'][-1] if history['student_a_val_loss'] else float('inf'),
-                'B': history['student_b_val_loss'][-1] if history['student_b_val_loss'] else float('inf'),
-                'C': history['student_c_val_loss'][-1] if history['student_c_val_loss'] else float('inf')
+                'B': history['student_b_val_loss'][-1] if history['student_b_val_loss'] else float('inf')
             }
+            if 'student_c_val_loss' in history:
+                val_losses['C'] = history['student_c_val_loss'][-1] if history['student_c_val_loss'] else float('inf')
             best_name = min(val_losses.keys(), key=lambda k: val_losses[k])
             print(f"Best student based on validation loss: {best_name} (loss: {val_losses[best_name]:.4f})")
             return best_name, None, None
@@ -59,13 +60,31 @@ def print_teacher_info(teacher, best_student_name):
         Teacher now learns from pseudo-labels, not weight copying.
         The teacher in the checkpoint should already be trained on best student's pseudo-labels.
     """
-    print(f"Teacher model loaded (initialized from Student A architecture)")
+    print(f"Teacher model loaded (Cross-Attention Teacher Network)")
     print(f"Best student during training: {best_student_name}")
     print(f"Note: Teacher learns from pseudo-labels, not weight copying")
     print(f"All students contribute through their predictions")
 
 
 def visualize_predictions_unlabeled(model, dataloader, device, save_dir, model_name, num_samples=20):
+def build_teacher_from_checkpoint(args, device, checkpoint):
+    key = 'teacher' if args.teacher_variant == 'live' else 'teacher_ema'
+    if key not in checkpoint:
+        raise KeyError(f"Checkpoint does not contain '{key}' weights.")
+    teacher = CrossAttentionTeacher(
+        in_channels=3,
+        num_classes=1,
+        base_channels=args.teacher_base_channels,
+        num_students=2,
+        student_channels=args.teacher_student_channels,
+        proj_channels=args.teacher_proj_channels,
+        num_heads=args.teacher_cross_heads,
+        num_fusion_blocks=args.teacher_num_fusion_blocks,
+        bilinear=False
+    ).to(device)
+    teacher.load_state_dict(checkpoint[key])
+    teacher.eval()
+    return teacher
     """
     Visualize predictions on unlabeled images
     
@@ -92,7 +111,9 @@ def visualize_predictions_unlabeled(model, dataloader, device, save_dir, model_n
                 images = images[0]
             
             images = images.to(device)
-            predictions = model(images)
+            # Models output logits, convert to probabilities
+            predictions_logits = model(images)
+            predictions = torch.sigmoid(predictions_logits)
             
             # Convert predictions to numpy for visualization
             predictions_np = predictions.cpu().numpy()
@@ -149,7 +170,7 @@ def visualize_predictions_unlabeled(model, dataloader, device, save_dir, model_n
                 sample_count += 1
 
 
-def compute_quality_scores(predictions_list, images, judge):
+def compute_quality_scores(predictions_list, images, judge, student_names):
     """
     Compute quality scores for predictions using the judge
     
@@ -169,12 +190,12 @@ def compute_quality_scores(predictions_list, images, judge):
     # Average scores per model
     avg_scores = scores.mean(dim=0).cpu().numpy()
     
-    return {
-        'A': float(avg_scores[0]),
-        'B': float(avg_scores[1]),
-        'C': float(avg_scores[2]),
-        'best_avg': float(best_scores.mean().item())
+    scores_dict = {
+        name: float(avg_scores[idx])
+        for idx, name in enumerate(student_names)
     }
+    scores_dict['best_avg'] = float(best_scores.mean().item())
+    return scores_dict
 
 
 def main():
@@ -194,6 +215,14 @@ def main():
                        help='Use pretrained weights for Swin-UNet')
     parser.add_argument('--swin_pretrained_path', type=str, default=None,
                        help='Path to local pretrained weights for Swin-UNet')
+    parser.add_argument('--teacher_variant', type=str, default='live',
+                       choices=['live', 'ema'],
+                       help='Which teacher weights to use (live or EMA)')
+    parser.add_argument('--teacher_base_channels', type=int, default=64)
+    parser.add_argument('--teacher_proj_channels', type=int, default=64)
+    parser.add_argument('--teacher_student_channels', type=int, default=64)
+    parser.add_argument('--teacher_cross_heads', type=int, default=4)
+    parser.add_argument('--teacher_num_fusion_blocks', type=int, default=2)
     parser.add_argument('--skip_hard_copy', action='store_true',
                        help='Skip hard copy step (use teacher as-is)')
     
@@ -216,7 +245,8 @@ def main():
     
     # Load checkpoint
     print(f"Loading checkpoint from {args.checkpoint}...")
-    checkpoint = torch.load(args.checkpoint, map_location=device)
+    # weights_only=False needed for PyTorch 2.6+ (checkpoint contains numpy objects)
+    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     
     # Find best student
     best_student_name, _, _ = find_best_student(checkpoint, device)
@@ -227,9 +257,9 @@ def main():
         'A': UNet(n_channels=3, n_classes=1).to(device),
         'B': SwinUNet(in_channels=3, num_classes=1,
                      pretrained=args.swin_pretrained,
-                     pretrained_path=args.swin_pretrained_path).to(device),
-        'C': GeomAwareUNet(n_channels=3, n_classes=1).to(device)
+                     pretrained_path=args.swin_pretrained_path).to(device)
     }
+    student_names = list(students.keys())
     
     # Load student weights
     for name, model in students.items():
@@ -240,13 +270,7 @@ def main():
             print(f"⚠ Warning: No weights found for Student {name}")
     
     # Initialize teacher
-    teacher = TeacherModel(students['A']).to(device)
-    if 'teacher' in checkpoint:
-        # Teacher state dict is stored as {'teacher': state_dict}
-        teacher.load_state_dict(checkpoint['teacher'])
-        print("✓ Loaded Teacher weights")
-    else:
-        print("⚠ Warning: No teacher weights found, using Student A initialization")
+    teacher = build_teacher_from_checkpoint(args, device, checkpoint)
     
     # Print teacher information
     # Note: Teacher now learns from pseudo-labels during training, not weight copying
@@ -286,12 +310,11 @@ def main():
     models_to_test = {
         'Student_A': students['A'],
         'Student_B': students['B'],
-        'Student_C': students['C'],
         'Teacher': teacher
     }
     
     all_predictions = {}
-    quality_scores_all = {'A': [], 'B': [], 'C': []}
+    quality_scores_all = {name: [] for name in student_names}
     
     # First pass: collect predictions and compute quality scores
     print("\nCollecting predictions and computing quality scores...")
@@ -301,24 +324,25 @@ def main():
                 images = images[0]
             images = images.to(device)
             
-            # Get predictions from all students
+            # Get predictions from all students (models output logits)
             student_preds = {}
             for name, model in students.items():
                 model.eval()
-                student_preds[name] = model(images)
+                logits = model(images)
+                student_preds[name] = torch.sigmoid(logits)  # Convert to probabilities for judge
             
             # Compute quality scores
-            predictions_list = [student_preds['A'], student_preds['B'], student_preds['C']]
-            scores = compute_quality_scores(predictions_list, images, judge)
+            predictions_list = [student_preds[name] for name in student_names]
+            scores = compute_quality_scores(predictions_list, images, judge, student_names)
             
-            for name in ['A', 'B', 'C']:
+            for name in student_names:
                 quality_scores_all[name].append(scores[name])
     
     # Print average quality scores
     print("\n" + "="*60)
     print("Average Quality Scores (across all unlabeled images):")
     print("="*60)
-    for name in ['A', 'B', 'C']:
+    for name in student_names:
         avg_score = np.mean(quality_scores_all[name])
         print(f"Student {name}: {avg_score:.4f}")
     

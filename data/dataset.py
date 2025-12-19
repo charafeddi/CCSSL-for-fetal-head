@@ -26,21 +26,18 @@ class FetalHeadDataset(Dataset):
     Handles dimension matching and proper mask processing (soft boundaries)
     """
     
-    def __init__(self, image_dir, mask_dir=None, transform=None, is_labeled=True, use_grayscale=True):
+    def __init__(self, image_dir, mask_dir=None, transform=None, is_labeled=True):
         """
         Args:
             image_dir: Directory containing images
             mask_dir: Directory containing masks (None for unlabeled data)
             transform: Optional albumentations transform to be applied
             is_labeled: Whether this is labeled data
-            use_grayscale: If True, keep images as grayscale (1 channel). If False, convert to RGB (3 channels).
-                          NOTE: Models currently expect 3 channels, but grayscale is more appropriate for ultrasound.
         """
         self.image_dir = image_dir
         self.mask_dir = mask_dir
         self.transform = transform
         self.is_labeled = is_labeled
-        self.use_grayscale = use_grayscale
         
         # Get list of image files
         self.image_files = sorted([f for f in os.listdir(image_dir) if f.endswith('.png')])
@@ -90,18 +87,56 @@ class FetalHeadDataset(Dataset):
                 # Resize mask to match image dimensions using nearest neighbor
                 mask = cv2.resize(mask, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_NEAREST)
         
-        # CRITICAL FIX: Handle grayscale properly
-        # Option 1: Keep as grayscale (1 channel) - more appropriate for ultrasound
-        # Option 2: Convert to RGB (3 channels) - required by current models
-        # For now, convert to RGB to match current model expectations
-        # TODO: Update models to accept grayscale (1 channel) for better performance
-        if not self.use_grayscale:
-            # Convert grayscale to RGB (duplicate channels) for compatibility with current models
-            # NOTE: This is not ideal - models should be updated to handle grayscale
-            image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+        # CRITICAL FIX: ROI cropping (curriculum: 100% for first 30 epochs, then mix)
+        # Crop around foreground so FG occupies 10-20% instead of <1%
+        # For thin boundaries, we need 100% ROI cropping early to learn boundary shape
+        roi_crop_prob = getattr(self, 'roi_crop_prob', 1.0)  # Default 100% for curriculum
+        roi_crop_epoch = getattr(self, 'roi_crop_epoch', 0)  # Current epoch for curriculum
+        
+        # Curriculum: 100% ROI for first 30 epochs, then use configured probability
+        if roi_crop_epoch < 30:
+            effective_roi_prob = 1.0
         else:
-            # Keep as grayscale (will be expanded to 3D later if needed)
-            image = image[:, :, np.newaxis]  # (H, W) -> (H, W, 1)
+            effective_roi_prob = roi_crop_prob
+        
+        if self.is_labeled and mask is not None and effective_roi_prob > 0 and np.random.rand() < effective_roi_prob:
+            bbox = self._get_foreground_bbox(mask)
+            if bbox is not None:
+                x_min, y_min, x_max, y_max = bbox
+                H, W = image.shape[:2]
+                
+                # Expand bbox by 50% to include context
+                width = x_max - x_min
+                height = y_max - y_min
+                x_center = (x_min + x_max) // 2
+                y_center = (y_min + y_max) // 2
+                
+                # Expand by 50%
+                new_width = int(width * 1.5)
+                new_height = int(height * 1.5)
+                
+                # Ensure crop size is at least 128x128 and at most image size
+                crop_size = max(128, min(new_width, new_height, W, H))
+                crop_size = min(crop_size, W, H)
+                
+                # Calculate crop bounds
+                x_min_crop = max(0, x_center - crop_size // 2)
+                y_min_crop = max(0, y_center - crop_size // 2)
+                x_max_crop = min(W, x_min_crop + crop_size)
+                y_max_crop = min(H, y_min_crop + crop_size)
+                
+                # Adjust if we hit boundaries
+                if x_max_crop - x_min_crop < crop_size:
+                    x_min_crop = max(0, x_max_crop - crop_size)
+                if y_max_crop - y_min_crop < crop_size:
+                    y_min_crop = max(0, y_max_crop - crop_size)
+                
+                # Crop image and mask
+                image = image[y_min_crop:y_max_crop, x_min_crop:x_max_crop]
+                mask = mask[y_min_crop:y_max_crop, x_min_crop:x_max_crop]
+        
+        # Convert grayscale ultrasound to RGB by duplicating channels
+        image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
         
         # Apply transforms using albumentations
         if self.transform:
@@ -116,12 +151,7 @@ class FetalHeadDataset(Dataset):
             # No transforms - just normalize to [0, 1] and convert to tensor
             if isinstance(image, np.ndarray):
                 image = image.astype(np.float32) / 255.0
-                if self.use_grayscale:
-                    # (H, W, 1) -> (1, H, W)
-                    image = torch.from_numpy(image).permute(2, 0, 1).float()
-                else:
-                    # (H, W, 3) -> (3, H, W)
-                    image = torch.from_numpy(image).permute(2, 0, 1).float()
+                image = torch.from_numpy(image).permute(2, 0, 1).float()
             if mask is not None:
                 mask = torch.from_numpy(mask).float() / 255.0
         
@@ -169,17 +199,10 @@ class FetalHeadDataset(Dataset):
         
         # Ensure image is [C, H, W] format
         if isinstance(image, np.ndarray):
-            if image.ndim == 2:
-                image = image[np.newaxis, :, :]  # (H, W) -> (1, H, W)
-            elif image.ndim == 3:
-                if image.shape[2] == 1:
-                    # Grayscale: (H, W, 1) -> (1, H, W)
-                    image = torch.from_numpy(image).permute(2, 0, 1).float()
-                elif image.shape[2] == 3:
-                    # RGB: (H, W, 3) -> (3, H, W)
-                    image = torch.from_numpy(image).permute(2, 0, 1).float()
-                else:
-                    image = torch.from_numpy(image).float()
+            if image.ndim == 3 and image.shape[2] == 3:
+                image = torch.from_numpy(image).permute(2, 0, 1).float()
+            elif image.ndim == 2:
+                image = torch.from_numpy(image).unsqueeze(0).float()
             else:
                 image = torch.from_numpy(image).float()
         
@@ -189,7 +212,30 @@ class FetalHeadDataset(Dataset):
             return image
     
     @staticmethod
-    def get_transforms(is_training=True, img_size=(256, 256), is_unlabeled=False, use_grayscale=True):
+    def _get_foreground_bbox(mask):
+        """Get bounding box of foreground region in mask"""
+        if isinstance(mask, torch.Tensor):
+            mask_np = mask.cpu().numpy()
+        else:
+            mask_np = mask
+        
+        # Handle different mask formats
+        if mask_np.ndim == 3:
+            mask_np = mask_np[0]  # Take first channel
+        
+        # Find foreground pixels (value > 0.5)
+        fg_pixels = np.where(mask_np > 0.5)
+        
+        if len(fg_pixels[0]) == 0:
+            return None  # No foreground found
+        
+        y_min, y_max = fg_pixels[0].min(), fg_pixels[0].max()
+        x_min, x_max = fg_pixels[1].min(), fg_pixels[1].max()
+        
+        return (x_min, y_min, x_max, y_max)
+    
+    @staticmethod
+    def get_transforms(is_training=True, img_size=(256, 256), is_unlabeled=False, roi_crop_prob=0.4):
         """
         Get data augmentation transforms using albumentations
         
@@ -202,7 +248,6 @@ class FetalHeadDataset(Dataset):
             is_training: Whether to apply training augmentations
             img_size: Target image size (height, width) tuple or int
             is_unlabeled: If True, use weak augmentation (SSL best practice)
-            use_grayscale: If True, expect grayscale input (1 channel). If False, expect RGB (3 channels).
         """
         if isinstance(img_size, int):
             img_size = (img_size, img_size)
@@ -210,15 +255,8 @@ class FetalHeadDataset(Dataset):
         # CRITICAL FIX: Use simple [0,1] normalization instead of ImageNet
         # ImageNet normalization is wrong for medical ultrasound images
         # Ultrasound images have completely different pixel statistics
-        if use_grayscale:
-            # Grayscale normalization: mean=0, std=1 (after /255)
-            normalize_mean = [0.0]
-            normalize_std = [1.0]
-        else:
-            # RGB normalization: simple [0,1] range (no ImageNet stats)
-            # This is more appropriate for ultrasound images
-            normalize_mean = [0.0, 0.0, 0.0]  # No mean subtraction
-            normalize_std = [1.0, 1.0, 1.0]     # No std division (already in [0,1])
+        normalize_mean = [0.0, 0.0, 0.0]
+        normalize_std = [1.0, 1.0, 1.0]
         
         if is_training:
             if is_unlabeled:
@@ -252,17 +290,18 @@ class FetalHeadDataset(Dataset):
                     A.Rotate(
                         limit=10,
                         p=0.5,
-                        border_mode=cv2.BORDER_CONSTANT,
-                        value=0,
-                        mask_value=0
+                        border_mode=cv2.BORDER_CONSTANT
                     ),
                     A.RandomBrightnessContrast(
                         brightness_limit=0.2,
                         contrast_limit=0.2,
                         p=0.5
                     ),
-                    A.GaussianBlur(blur_limit=(3, 7), p=0.3),
-                    A.GaussNoise(var_limit=(10.0, 50.0), p=0.3),
+                    # CRITICAL FIX: Removed GaussianBlur and GaussNoise for thin boundaries
+                    # Blur destroys boundary topology, noise makes boundaries unstable
+                    # Keep only affine transforms (rotation, translation, scale) that preserve topology
+                    # A.GaussianBlur(blur_limit=(3, 7), p=0.3),  # REMOVED - destroys boundaries
+                    # A.GaussNoise(p=0.3),  # REMOVED - makes boundaries unstable
                     A.Normalize(
                         mean=normalize_mean,
                         std=normalize_std
@@ -285,8 +324,8 @@ class FetalHeadDataset(Dataset):
 
 
 def get_dataloaders(labeled_image_dir, labeled_mask_dir, unlabeled_image_dir=None,
-                   batch_size=8, num_workers=4, img_size=(256, 256), train_split=0.8, 
-                   use_all_for_training=False, use_grayscale=False):
+                   batch_size=8, unlabeled_batch_size=None, num_workers=4, img_size=(256, 256), train_split=0.8, 
+                   use_all_for_training=False):
     """
     Create data loaders for labeled and unlabeled data - SSL-Stable Version
     
@@ -304,8 +343,6 @@ def get_dataloaders(labeled_image_dir, labeled_mask_dir, unlabeled_image_dir=Non
         img_size: Target image size (height, width) tuple or int
         train_split: Train/val split ratio (ignored if use_all_for_training=True)
         use_all_for_training: If True, use all labeled data for training (no validation split)
-        use_grayscale: If True, use grayscale (1 channel). If False, use RGB (3 channels).
-                      NOTE: Current models expect 3 channels, but grayscale is more appropriate.
     
     Returns:
         train_loader: DataLoader for labeled training data
@@ -327,21 +364,18 @@ def get_dataloaders(labeled_image_dir, labeled_mask_dir, unlabeled_image_dir=Non
             transform=FetalHeadDataset.get_transforms(
                 is_training=True, 
                 img_size=img_size, 
-                is_unlabeled=False,
-                use_grayscale=use_grayscale
+                is_unlabeled=False
             ),
-            is_labeled=True,
-            use_grayscale=use_grayscale
+            is_labeled=True
         )
-        val_dataset = train_dataset  # Use same dataset for validation (will use training transforms)
+        val_dataset = train_dataset  # Use same dataset for validation (consistent masks)
     else:
         # Create full dataset first
         full_dataset = FetalHeadDataset(
             image_dir=labeled_image_dir,
             mask_dir=labeled_mask_dir,
             transform=None,  # Will set transforms separately for train/val
-            is_labeled=True,
-            use_grayscale=use_grayscale
+            is_labeled=True
         )
         
         # Split into train and val
@@ -367,11 +401,9 @@ def get_dataloaders(labeled_image_dir, labeled_mask_dir, unlabeled_image_dir=Non
             transform=FetalHeadDataset.get_transforms(
                 is_training=True, 
                 img_size=img_size, 
-                is_unlabeled=False,
-                use_grayscale=use_grayscale
+                is_unlabeled=False
             ),
-            is_labeled=True,
-            use_grayscale=use_grayscale
+            is_labeled=True
         )
         # Filter to train indices
         train_dataset.image_files = [full_dataset.image_files[i] for i in train_indices]
@@ -383,11 +415,9 @@ def get_dataloaders(labeled_image_dir, labeled_mask_dir, unlabeled_image_dir=Non
             mask_dir=labeled_mask_dir,
             transform=FetalHeadDataset.get_transforms(
                 is_training=False, 
-                img_size=img_size,
-                use_grayscale=use_grayscale
+                img_size=img_size
             ),
-            is_labeled=True,
-            use_grayscale=use_grayscale
+            is_labeled=True
         )
         # Filter to val indices
         val_dataset.image_files = [full_dataset.image_files[i] for i in val_indices]
@@ -415,6 +445,8 @@ def get_dataloaders(labeled_image_dir, labeled_mask_dir, unlabeled_image_dir=Non
     
     # CRITICAL FIX: Create unlabeled loader with WEAK augmentation
     # Strong augmentation on unlabeled data breaks consistency loss and judge scoring
+    # Use separate batch size for unlabeled (typically 2x labeled for more SSL signal)
+    unlabeled_batch = unlabeled_batch_size if unlabeled_batch_size is not None else batch_size
     unlabeled_loader = None
     if unlabeled_image_dir is not None and os.path.exists(unlabeled_image_dir):
         unlabeled_dataset = FetalHeadDataset(
@@ -423,15 +455,13 @@ def get_dataloaders(labeled_image_dir, labeled_mask_dir, unlabeled_image_dir=Non
             transform=FetalHeadDataset.get_transforms(
                 is_training=True,  # Still use training mode, but weak augmentation
                 img_size=img_size, 
-                is_unlabeled=True,  # CRITICAL: This triggers weak augmentation
-                use_grayscale=use_grayscale
+                is_unlabeled=True  # CRITICAL: This triggers weak augmentation
             ),
-            is_labeled=False,
-            use_grayscale=use_grayscale
+            is_labeled=False
         )
         unlabeled_loader = DataLoader(
             unlabeled_dataset,
-            batch_size=batch_size,
+            batch_size=unlabeled_batch,
             shuffle=True,
             num_workers=num_workers,
             pin_memory=True

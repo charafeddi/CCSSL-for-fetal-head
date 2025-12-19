@@ -82,6 +82,7 @@ class UNet(nn.Module):
         self.n_channels = n_channels
         self.n_classes = n_classes
         self.bilinear = bilinear
+        self.last_decoder_features = None
 
         self.inc = DoubleConv(n_channels, 64)
         self.down1 = Down(64, 128)
@@ -108,6 +109,7 @@ class UNet(nn.Module):
         x = self.up2(x, x3)
         x = self.up3(x, x2)
         x = self.up4(x, x1)
+        self.last_decoder_features = x
         
         # CRITICAL FIX: Output logits (not sigmoid) for proper SSL and KD
         # Sigmoid will be applied in loss functions

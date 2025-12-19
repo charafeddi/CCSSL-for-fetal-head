@@ -1,12 +1,18 @@
 # Configuration file for CC-SSL Training
 
+# RECOVERY MODE: Set to true to enable supervised-only recovery training
+# recovery_mode: false  # Set to true to enable recovery from collapse
+# recovery_epochs: 8     # Number of epochs for supervised-only recovery
+# recovery_bce_weight: 0.10  # Stronger BCE anchor during recovery
+# recovery_teacher_lr: 2.5e-5  # Lower teacher LR during recovery
+
 # Data paths
 data:
   labeled_image_dir: "dataset/training/labeled/images"
   labeled_mask_dir: "dataset/training/labeled/masks"
   unlabeled_image_dir: "dataset/training/unlabeled/images"
-  test_image_dir: "dataset/test/images"
-  test_mask_dir: "dataset/test/masks"
+  test_image_dir: "dataset/testing/images"
+  test_mask_dir: "dataset/testing/masks"  # Update this too if you converted test masks
   # Alternative dataset with 10-90
   dataset_90_10:
     labeled_image_dir: "dataset-10-90/training/labeled/images"
@@ -16,7 +22,7 @@ data:
     test_mask_dir: "dataset-10-90/test/masks"
 # Data parameters
 data_params:
-  batch_size: 8
+  batch_size: 4
   num_workers: 4
   img_size: [256, 256]  # [height, width]
   train_split: 0.8
@@ -30,34 +36,175 @@ test:
 
 # Training parameters
 training:
-  batch_size: 8
-  num_epochs: 100
-  learning_rate: 0.0001
-  weight_decay: 0.00001
+  batch_size: 2  # Labeled batch size
+  unlabeled_batch_size: 4  # Unlabeled batch size (2x labeled for more SSL signal)
+  num_epochs: 300
+  learning_rate: 0.00005  # Student LR
+  teacher_learning_rate: 1e-5  # Lower teacher LR to keep teacher stable
+  weight_decay: 0.0
   img_size: [256, 256]  # [height, width]
   num_workers: 4
   train_split: 0.8
   save_freq: 10
+  warmup_epochs: 5
+  early_stopping_patience: 20
+  early_stopping_min_delta: 0.0001
+  # Curriculum for pseudo-label confidence (SOFTER GATING)
+  pl_confidence_start: 0.4  # Start trusting at 0.4
+  pl_confidence_end: 0.65   # Lowered from 0.8 - prevents premature SSL shutdown
+  pl_confidence_ramp_epochs: 150  # Extended from 50 - gentler ramp
+  unlabeled_grad_scale_start: 1.0  # Soften unlabeled pressure early to avoid background collapse
+  unlabeled_grad_scale_end: 1.0
+  unlabeled_grad_scale_hold_epochs: 40
+  unlabeled_grad_scale_ramp_epochs: 80
+  feature_distil_weight_start: 1.0
+  feature_distil_weight_end: 0.25
+  feature_distil_ramp_epochs: 45
 
 # Loss weights
-# CRITICAL FIX: Dice-dominant loss (2*Dice + BCE) for sparse foreground masks
-# This prevents models from defaulting to "all black" predictions
+# REVERTED TO BCE + DICE (like when we got good results)
 loss:
-  dice_weight: 0.67  # Increased from 0.5 to 0.67 (2*Dice + BCE)
-  bce_weight: 0.33   # Decreased from 0.5 to 0.33
-  cons_weight: 1.0
+  # Dice + BCE (classic combination that worked well)
+  dice_weight: 0.0      # Disabled - using DWFP instead
+  bce_weight: 0.0       # Disabled
+  bce_pos_weight: 1.0   # Used for BCE stabilization term
+  bce_stabilization_weight: 0.0   # Disabled when using DWFP
+  bce_stabilization_ramp_epochs: 20
+  # Distance-Weighted Pixel Loss (DWFP) - GPU chamfer DT weighting
+  use_dwfp: true
+  dwfp_alpha: 1.0
+  fg_prior_weight: 0.02  # tiny foreground prior to avoid all-background optimum
+  dwfp_bce_weight: 0.02  # tiny BCE stabilizer to keep logits from saturating
+  tv_weight: 0.0         # TV disabled for now
+  focal_dice_gamma: 2.0 # Not used
+  boundary_weight: 0.0  # Disabled (keep it simple)
+  tv_weight: 0.0        # Disabled (keep it simple)
+  shape_weight: 0.0     # Disabled (keep it simple)
+  # Tversky Loss (PRIMARY LOSS - prevents over-prediction)
+  tversky_alpha: 0.6    # Legacy fallback (ignored when DWFP is on)
+  tversky_beta: 0.4
+  tversky_gamma: 0.75
+  cons_weight: 0.05  # Small but always-on consistency
+  cons_weight_start: 0.02  # Start lower to avoid early domination
+  cons_weight_end: 0.04    # Lower cap to reduce saturation pressure
+  cons_weight_ramp_start_epoch: 1   # Start ramp immediately (no gating)
+  cons_weight_ramp_epochs: 30       # Smooth ramp to avoid sudden jumps
+  cons_early_cap: 0.02      # Early safety cap
+  cons_cap_epochs: 10
+  consistency_dice_threshold: 0.0   # No gating by Dice (consistency always applied)
+  # For thin boundaries, we use 0.30 instead of 0.45 to allow earlier consistency
+  # But still prevent consistency from collapsing boundaries before they're learned
+  consistency_alpha: 3.0
+  # Soft confidence weighting (no hard gating)
+  use_soft_confidence: true
+  confidence_sigmoid_alpha: 10.0  # Sharpness of sigmoid for soft confidence
+  # Temperature scaling to prevent overconfidence collapse
+  teacher_distillation_temp: 4.0  # Softer targets to reduce saturation
+  kd_weight_cap: 0.02   # Global cap on KD to avoid saturation
 
-# Judge parameters (DS-AF)
+# Judge parameters (DS-AF) - Quality scoring weights (not loss weights)
 judge:
-  boundary_weight: 0.5
-  contour_weight: 0.5
+  boundary_weight: 0.5  # Weight for boundary consistency in quality scoring
+  contour_weight: 0.5  # Weight for contour regularity in quality scoring
 
 # Teacher parameters (EMA)
 teacher:
   alpha_reward: 0.999      # Fast EMA when quality > threshold
   alpha_penalty: 0.9999    # Slow EMA when quality <= threshold
   quality_threshold: 0.7
+  clamp_logits: 4.0
+  teacher_ema_decay: 0.995
+  kd_gate_sharpness: 8.0
+  kd_gate_bias: 0.0
+  kd_gate_min: 0.2
+  kd_gate_max: 0.95
+  kd_force_epochs: 40
+  quality_force_epochs: 30
+  quality_weight_floor: 0.7
+  fusion_ramp_epochs: 25
+  fusion_scale_min: 0.3  # Start low for stability
+  fusion_scale_max: 0.4  # CRITICAL FIX: Reduced to 0.4 (was 0.6) - stable but strong enough, prevents explosion
+  fusion_activation_threshold: 0.1
+  fusion_activation_epoch: 10
+  fusion_activation_scale: 0.4  # CRITICAL FIX: Reduced to 0.4 (was 0.6) - prevents attention explosion
+  fusion_gate_floor: 0.1
+  fusion_residual_target: 0.4  # CRITICAL FIX: Reduced to 0.4 (was 0.6) - stable but strong enough
+  attn_temp: 2.0  # Softmax temperature to prevent attention collapse
+  student_skip_scale: 0.5  # EMERGENCY FIX: Increased from 0.3 to enable skip path (was 0.0)
+  student_skip_ramp_epochs: 40
+  student_kv_scale: 1.0  # EMERGENCY FIX: Increased from default to make student features effective
+  ema_decay_warm: 0.99  # Align warm decay with stable EMA
+  ema_decay: 0.99  # Stable EMA
+  ema_decay_switch_epoch: 80
+  projector_clip_value: 4.0
+  kd_weight_floor: 0.2
+  kd_weight_floor_epochs: 40
+  ema_reset_delta: 0.02  # Reduced from 0.05 - sync EMA if gap > 0.02
+  ema_reset_patience: 3
+  logit_reg_weight: 0.01  # CRITICAL FIX: Increased to 0.01 for epochs 0-30 to prevent logit explosion
+  # Must avoid mean logit < -3.0 and std logit > 1.0 early in training
+  block2_residual_multiplier: 1.3  # Boost Block 2 residual scale to prevent gradient starvation (1.3-1.5 recommended)
+  block2_logit_temp: 0.5  # Block 2 attention logit temperature (< 1.0 amplifies scores to wake up dead attention)
+  teacher_sup_weight: 0.6  # Increase supervised weight to anchor teacher against KD/cons
+  use_confidence_penalty: false  # EMERGENCY FIX: Disabled permanently until teacher stabilizes
+  confidence_quality_weight: 0.0  # EMERGENCY FIX: Set to 0.0 to prevent logit collapse
+  confidence_quality_threshold: 0.6  # Quality threshold below which penalty applies (only penalize when wrong)
+  learning_rate: 1e-5 # Default teacher LR (after warm-up) - reduced from 1e-4 for stability
+  teacher_warmup_epochs: 10  # CRITICAL FIX: Teacher warm-up curriculum for thin boundaries
+  teacher_warmup_lr: 1e-5 # Low LR for first 10 epochs, then warm to 1e-4
+  distillation_temp: 4.0  # Base temperature for teacher distillation (early training)
+  distillation_temp_epoch_40: 6.0  # Temperature after epoch 40 (prevents saturation)
+  distillation_temp_epoch_80: 12.0  # Temperature after epoch 80 (forces softer distributions)
 
+# Quality and gating defaults
+quality:
+  pl_quality_floor_start: 0.40
+  pl_quality_floor_end: 0.60
+  pl_quality_floor_ramp_epochs: 40
+  pl_quality_margin: 0.03
+  pl_confidence_min: 0.20
+  pl_confidence_max: 1.00
+  kd_quality_low_start: 0.40
+  kd_quality_low_end: 0.60
+  kd_quality_low_ramp_epochs: 40
+  kd_quality_margin: 0.05
+  kd_quality_high: 0.65
+  kd_confidence_min: 0.20
+  kd_confidence_max: 1.00
+  kd_weight_floor_quality_start: 0.40
+  kd_weight_floor_quality_end: 0.60
+  kd_weight_floor_quality_ramp_epochs: 40
+  kd_weight_floor_quality_margin: 0.05
+  kd_weight_floor_value: 0.15
+  teacher_kd_gate_quality_floor: 0.55
+  teacher_kd_low_quality_scale: 0.4
+  consistency_quality_floor_start: 0.30
+  consistency_quality_floor_end: 0.60
+  consistency_quality_floor_ramp_epochs: 40
+  consistency_quality_margin: 0.05
+  consistency_quality_ceiling: 0.60
+  consistency_confidence_min: 0.15
+  consistency_confidence_max: 1.00
+  consistency_min_weight_start: 0.20
+  consistency_min_weight_end: 0.10
+  consistency_min_weight_ramp_epochs: 70
+  consistency_weight_floor: 0.10
+  fusion_quality_low_start: 0.40
+  fusion_quality_low_end: 0.55
+  fusion_quality_low_ramp_epochs: 40
+  fusion_quality_margin: 0.05
+  fusion_quality_high: 0.62
+  fusion_low_quality_decay: 0.03
+  fusion_quality_bonus: 0.2
+  quality_smoothing_momentum: 0.6
+  judge_smoothing_momentum: 0.6
+  pl_freeze_scale: 0.3
+  curriculum_keep_ratio_start: 0.8
+  curriculum_keep_ratio_end: 1.0
+  curriculum_keep_ratio_ramp_epochs: 40
+  loss_confidence_momentum: 0.9
+  loss_confidence_scale: 5.0
+  loss_confidence_default: 0.5
 # Logging and saving
 logging:
   log_dir: "logs"

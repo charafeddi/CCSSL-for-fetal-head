@@ -44,6 +44,7 @@ class GeomAwareUNet(nn.Module):
         self.n_channels = n_channels
         self.n_classes = n_classes
         self.bilinear = bilinear
+        self.last_decoder_features = None
 
         # --- Standard U-Net Encoder ---
         self.inc = DoubleConv(n_channels, 64)
@@ -106,6 +107,7 @@ class GeomAwareUNet(nn.Module):
         # This creates a residual connection weighted by geometric certainty.
         shape_weight = 0.3  # Reduce shape map influence early (prevents noise amplification)
         x_enhanced = x + (x * shape_map * shape_weight)
+        self.last_decoder_features = x_enhanced
         
         # 3. Final Prediction based on Enhanced Features
         # CRITICAL FIX: Output logits (not sigmoid) for proper SSL and KD
